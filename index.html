@@ -426,15 +426,16 @@ select{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/
 /* ======================================================
    超市订单通 · 无需服务器的实时订货应用
    架构：GitHub Pages 静态页面 + 公共 MQTT 消息服务（EMQX）
+   数据：所有设备共用一条“云端公告板”保留消息（整包同步 + 自动合并）
    ====================================================== */
 var CFG = {
   broker: 'wss://broker.emqx.io:8084/mqtt',
   shop: 'mc7f3k9x2',
   base: 'superorder/mc7f3k9x2'
 };
-var T_ORDER = CFG.base + '/o/';
-var T_STATUS = CFG.base + '/s/';
-var T_CATALOG = CFG.base + '/catalog';
+// 云端“公告板”主题：整份数据（订单+状态+商品）作为一条 MQTT 保留消息长期保存在服务器上，
+// 任何设备上线即可拿到完整最新数据，再也不用担心错过历史订单。
+var T_STATE = 'superorder/test-1797736812684/o/A1';
 
 var STATUS_TEXT = { 'new': '待接单', 'accepted': '已接单', 'done': '已完成', 'cancelled': '已取消' };
 var STATUS_ORDER = { 'new': 0, 'accepted': 1, 'done': 2, 'cancelled': 3 };
@@ -507,8 +508,11 @@ var S = {
   statuses: lsJSON('statuses', {}),
   pending: lsJSON('pending', []),
   queuedStatus: lsJSON('queuedStatus', {}),
-  filter: 'all'
+  filter: 'all',
+  board: null,
+  boardDirty: lsGet('boardDirty', '0') === '1'
 };
+S.board = normalizeBoard(lsJSON('board', null));
 if (S.role !== 'owner') S.role = 'customer';
 if (!S.profile || typeof S.profile !== 'object') S.profile = { name: '', phone: '', addr: '', mode: 'delivery', time: '尽快送达' };
 if (!S.profile.mode) S.profile.mode = 'delivery';
@@ -544,7 +548,8 @@ function connectMQTT() {
   client.on('connect', function () {
     setConn('on');
     startFloodWindow();
-    applySubscriptions();
+    client.subscribe(T_STATE, { qos: 1 });
+    // 稍等片刻（让服务器先推来最新公告板并完成合并），再补发离线期间的改动
     flushQueues();
   });
   client.on('reconnect', function () { setConn('connecting'); });
@@ -553,65 +558,211 @@ function connectMQTT() {
   client.on('error', function (e) { try { console.warn('MQTT error', e && e.message); } catch (_) {} });
   client.on('message', onMessage);
 }
-function applySubscriptions() {
-  if (!client || !connected) return;
-  if (S.role === 'owner') {
-    client.subscribe(T_ORDER + '+', { qos: 1 });
-    client.subscribe(T_STATUS + '+', { qos: 1 });
-    client.subscribe(T_CATALOG, { qos: 1 });
-  } else {
-    try { client.unsubscribe(T_ORDER + '+'); } catch (e) {}
-    client.subscribe(T_STATUS + '+', { qos: 1 });
-    client.subscribe(T_CATALOG, { qos: 1 });
-  }
+
+/* ================= 云同步：公告板 =================
+   整份数据（订单 + 状态 + 商品清单）都放在同一条 MQTT 保留消息里。
+   任何设备上线订阅即可立即拿到完整最新数据；每次改动整包发布；
+   多设备并发改动时按「订单取并集、状态/商品取较新」自动合并，发现服务器版本缺数据会自动补发修正。 */
+function emptyBoard() { return { orders: {}, statuses: {}, catalog: null, catalogTs: 0, clearedBefore: 0, ts: 0 }; }
+function saveBoard() {
+  lsSetJSON('board', S.board);
+  lsSet('boardDirty', S.boardDirty ? '1' : '0');
 }
-function publishRaw(topic, obj, cb) {
-  if (!client || !connected) { if (cb) cb(new Error('offline')); return; }
-  client.publish(topic, JSON.stringify(obj), { qos: 1, retain: true }, function (err) { if (cb) cb(err); });
+function normalizeCatalog(arr) {
+  if (!Array.isArray(arr)) return null;
+  var out = [];
+  arr.forEach(function (p) {
+    if (!p || !p.name) return;
+    out.push({ emoji: p.emoji || '🛒', name: String(p.name), price: Number(p.price) || 0, unit: String(p.unit || '') });
+  });
+  return out.length ? out : null;
+}
+function normalizeBoard(raw) {
+  var b = emptyBoard();
+  if (!raw || typeof raw !== 'object') return b;
+  b.ts = Number(raw.ts) || 0;
+  b.catalogTs = Number(raw.catalogTs) || 0;
+  b.clearedBefore = Number(raw.clearedBefore) || 0;
+  b.catalog = normalizeCatalog(raw.catalog);
+  if (raw.orders && typeof raw.orders === 'object') {
+    Object.keys(raw.orders).forEach(function (k) {
+      var o = raw.orders[k];
+      if (o && o.id) { try { b.orders[String(o.id)] = normalizeOrder(o); } catch (e) {} }
+    });
+  }
+  if (raw.statuses && typeof raw.statuses === 'object') {
+    Object.keys(raw.statuses).forEach(function (k) {
+      var s = raw.statuses[k];
+      if (s && STATUS_TEXT[s.status]) b.statuses[String(k)] = { status: s.status, ts: Number(s.ts) || 0 };
+    });
+  }
+  return b;
+}
+function boardSig(b) {
+  var ids = Object.keys(b.orders).sort();
+  return JSON.stringify([
+    ids.map(function (id) { return [id, b.orders[id].ts]; }),
+    Object.keys(b.statuses).sort().map(function (id) { return [id, b.statuses[id].status, b.statuses[id].ts]; }),
+    b.catalogTs, b.catalog, b.clearedBefore
+  ]);
+}
+function mergeBoards(local, remote) {
+  var out = emptyBoard();
+  out.clearedBefore = Math.max(local.clearedBefore || 0, remote.clearedBefore || 0);
+  [remote, local].forEach(function (src) {
+    Object.keys(src.orders).forEach(function (id) {
+      var o = src.orders[id]; if (!o) return;
+      if ((o.ts || 0) < out.clearedBefore) return;
+      if (!out.orders[id] || (o.ts || 0) > (out.orders[id].ts || 0)) out.orders[id] = o;
+    });
+  });
+  [remote, local].forEach(function (src) {
+    Object.keys(src.statuses).forEach(function (id) {
+      var s = src.statuses[id]; if (!s) return;
+      if (!out.statuses[id] || (s.ts || 0) > (out.statuses[id].ts || 0)) out.statuses[id] = s;
+    });
+  });
+  if (local.catalog && local.catalogTs >= remote.catalogTs) { out.catalog = local.catalog; out.catalogTs = local.catalogTs; }
+  else if (remote.catalog) { out.catalog = remote.catalog; out.catalogTs = remote.catalogTs; }
+  else { out.catalog = local.catalog; out.catalogTs = local.catalogTs; }
+  out.ts = Math.max(local.ts || 0, remote.ts || 0);
+  return out;
+}
+var pushTimer = null, healTimer = null;
+function pruneBoard() {
+  // 公告板单条消息有大小上限（约 100KB），超出时只保留最近的订单，并在 clearedBefore 里记录“清空线”
+  var b = S.board;
+  var ids = Object.keys(b.orders);
+  ids.sort(function (x, y) { return (b.orders[x].ts || 0) - (b.orders[y].ts || 0); });
+  var drop = function (id) {
+    b.clearedBefore = Math.max(b.clearedBefore || 0, b.orders[id].ts || 0);
+    delete b.orders[id];
+    delete b.statuses[id];
+  };
+  while (ids.length > 150) drop(ids.shift());
+  while (ids.length && JSON.stringify(b).length > 75000) drop(ids.shift());
+  Object.keys(b.statuses).forEach(function (id) { if (!b.orders[id]) delete b.statuses[id]; });
+}
+function pushBoardNow() {
+  clearTimeout(pushTimer); pushTimer = null;
+  pruneBoard();
+  S.board.ts = Date.now();
+  if (!client || !connected) { S.boardDirty = true; saveBoard(); return; }
+  saveBoard();
+  client.publish(T_STATE, JSON.stringify(S.board), { qos: 1, retain: true }, function (err) {
+    if (err) { S.boardDirty = true; } else { S.boardDirty = false; }
+    saveBoard();
+  });
+}
+function pushBoardSoon(delay) {
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(pushBoardNow, delay == null ? 80 : delay);
+}
+function scheduleHeal() {
+  clearTimeout(healTimer);
+  healTimer = setTimeout(function () { pushBoardNow(); }, 400 + Math.random() * 1200);
 }
 function flushQueues() {
+  var had = false;
   if (S.pending.length) {
     var list = S.pending.slice();
     S.pending = [];
     lsSetJSON('pending', S.pending);
-    list.forEach(function (o) { publishRaw(T_ORDER + o.id, o); });
+    list.forEach(function (o) { S.board.orders[o.id] = normalizeOrder(o); });
+    had = true;
     toast('已补发 ' + list.length + ' 个离线订单');
   }
-  var keys = Object.keys(S.queuedStatus);
-  keys.forEach(function (id) {
+  Object.keys(S.queuedStatus).forEach(function (id) {
     var q = S.queuedStatus[id];
     delete S.queuedStatus[id];
-    lsSetJSON('queuedStatus', S.queuedStatus);
-    publishRaw(T_STATUS + id, { orderId: id, status: q.status, ts: q.ts });
+    var cur = S.board.statuses[id];
+    if (!cur || (cur.ts || 0) < (q.ts || 0)) S.board.statuses[id] = { status: q.status, ts: q.ts };
+    had = true;
   });
+  lsSetJSON('queuedStatus', S.queuedStatus);
+  if (had) { saveBoard(); pushBoardSoon(1500); }
+  else if (S.boardDirty) pushBoardSoon(1500);
+}
+function statusToast(id, status) {
+  var mine = S.myOrders.some(function (x) { return x.id === id; });
+  if (!mine) return;
+  var map = { accepted: '店主已接单，正在备货中', done: '订单已完成，感谢惠顾', cancelled: '订单已被取消' };
+  toast('订单进展：' + (map[status] || status));
+}
+function applyBoardToViews(fromRemote) {
+  var b = S.board;
+  var newOrders = [];
+  Object.keys(b.orders).forEach(function (id) {
+    var o = b.orders[id];
+    if (S.role === 'owner') {
+      var existed = !!S.ownerOrders[id];
+      S.ownerOrders[id] = Object.assign({}, S.ownerOrders[id] || {}, o);
+      if (!existed && fromRemote) newOrders.push(o);
+    }
+    for (var i = 0; i < S.myOrders.length; i++) {
+      if (S.myOrders[i].id === id) { S.myOrders[i] = o; break; }
+    }
+  });
+  if (b.clearedBefore) {
+    Object.keys(S.ownerOrders).forEach(function (id) {
+      if ((S.ownerOrders[id].ts || 0) < b.clearedBefore) delete S.ownerOrders[id];
+    });
+  }
+  lsSetJSON('ownerOrders', S.ownerOrders);
+  lsSetJSON('myOrders', S.myOrders);
+  Object.keys(b.statuses).forEach(function (id) {
+    var s = b.statuses[id];
+    var cur = S.statuses[id];
+    if (!cur) {
+      S.statuses[id] = { status: s.status, ts: s.ts || 0 };
+      if (fromRemote && s.status !== 'new') statusToast(id, s.status);
+    } else if ((s.ts || 0) > (cur.ts || 0)) {
+      if (cur.status !== s.status) statusToast(id, s.status);
+      S.statuses[id] = { status: s.status, ts: s.ts || 0 };
+    } else if ((s.ts || 0) === (cur.ts || 0) && cur.status !== s.status) {
+      S.statuses[id] = { status: s.status, ts: s.ts || 0 };
+    }
+  });
+  lsSetJSON('statuses', S.statuses);
+  if (b.catalog && JSON.stringify(b.catalog) !== JSON.stringify(S.catalog)) {
+    var hadApplied = lsGet('catalogApplied', '0') === '1';
+    S.catalog = normalizeCatalog(b.catalog) || S.catalog;
+    lsSetJSON('catalog', S.catalog);
+    lsSet('catalogApplied', '1');
+    if (S.tab === 'order') { renderChips(); renderCart(); }
+    if (S.tab === 'catalog') { renderCatalogEditor(); }
+    if (hadApplied && S.role === 'customer' && S.tab === 'order') toast('商品清单已更新');
+  }
+  if (fromRemote && S.role === 'owner' && newOrders.length && !firstFlood) {
+    newOrders.sort(function (a, c) { return (a.ts || 0) - (c.ts || 0); });
+    newOrders.forEach(function (o) { notifyNewOrder(o); });
+    var last = newOrders[newOrders.length - 1];
+    toast('🔔 新订单来啦：' + last.customer.name + ' ' + fmtMoney(last.total));
+  }
+  refreshCurrentView();
+}
+function mergeBoard(remoteRaw) {
+  var remote = normalizeBoard(remoteRaw);
+  var merged = mergeBoards(S.board, remote);
+  S.board = merged;
+  applyBoardToViews(true);
+  saveBoard();
+  if (boardSig(merged) !== boardSig(remote)) scheduleHeal();
 }
 
 /* ================= 消息处理 ================= */
 function onMessage(topic, payload) {
+  if (topic !== T_STATE) return;
   var text = '';
   try { text = typeof payload === 'string' ? payload : new TextDecoder('utf-8').decode(payload); } catch (e) { return; }
-  if (!text) return;
+  if (!text) {
+    // 服务器上的公告板被清空了：如果本机有数据，就自动补发回去
+    if (Object.keys(S.board.orders).length || (S.board.catalog && S.board.catalogTs)) scheduleHeal();
+    return;
+  }
   var data;
   try { data = JSON.parse(text); } catch (e) { return; }
-  if (topic === T_CATALOG) {
-    if (Array.isArray(data) && data.length) {
-      var changed = JSON.stringify(data) !== JSON.stringify(S.catalog);
-      S.catalog = data.map(function (p) { return { emoji: p.emoji || '🛒', name: String(p.name || ''), price: Number(p.price) || 0, unit: String(p.unit || '') }; });
-      lsSetJSON('catalog', S.catalog);
-      if (S.tab === 'order') { renderChips(); renderCart(); }
-      if (S.tab === 'catalog') { renderCatalogEditor(); }
-      if (changed && S.role === 'customer' && S.tab === 'order') toast('商品清单已更新');
-    }
-    return;
-  }
-  if (topic.indexOf(T_ORDER) === 0) {
-    mergeOrder(data);
-    return;
-  }
-  if (topic.indexOf(T_STATUS) === 0) {
-    if (data && data.orderId && data.status) mergeStatus(data.orderId, data.status, Number(data.ts) || Date.now(), false);
-    return;
-  }
+  mergeBoard(data);
 }
 function normalizeOrder(o) {
   var items = Array.isArray(o.items) ? o.items.map(function (it) {
@@ -632,26 +783,9 @@ function normalizeOrder(o) {
 function mergeOrder(raw) {
   if (!raw || !raw.id) return;
   var o = normalizeOrder(raw);
-  var isNewForOwner = false;
-  var mi = -1;
-  for (var i = 0; i < S.myOrders.length; i++) { if (S.myOrders[i].id === o.id) { mi = i; break; } }
-  if (mi >= 0) {
-    S.myOrders[mi] = o;
-    lsSetJSON('myOrders', S.myOrders);
-  }
-  if (S.role === 'owner') {
-    var existed = !!S.ownerOrders[o.id];
-    S.ownerOrders[o.id] = Object.assign({}, S.ownerOrders[o.id] || {}, o);
-    lsSetJSON('ownerOrders', S.ownerOrders);
-    if (!existed) {
-      isNewForOwner = true;
-      if (!firstFlood) {
-        notifyNewOrder(o);
-        toast('🔔 新订单来啦：' + o.customer.name + ' ' + fmtMoney(o.total));
-      }
-    }
-  }
-  refreshCurrentView(isNewForOwner);
+  S.board.orders[o.id] = o;
+  saveBoard();
+  applyBoardToViews(true);
 }
 function mergeStatus(id, status, ts, silent) {
   if (!id || !STATUS_TEXT[status]) return;
@@ -660,13 +794,10 @@ function mergeStatus(id, status, ts, silent) {
   var changed = !cur || cur.status !== status;
   S.statuses[id] = { status: status, ts: ts || Date.now() };
   lsSetJSON('statuses', S.statuses);
-  if (changed && !silent) {
-    var mine = S.myOrders.some(function (x) { return x.id === id; });
-    if (mine) {
-      var map = { accepted: '店主已接单，正在备货中', done: '订单已完成，感谢惠顾', cancelled: '订单已被取消' };
-      toast('订单进展：' + (map[status] || status));
-    }
-  }
+  var bs = S.board.statuses[id];
+  if (!bs || (bs.ts || 0) <= (ts || 0)) S.board.statuses[id] = { status: status, ts: ts || Date.now() };
+  saveBoard();
+  if (changed && !silent) statusToast(id, status);
   refreshCurrentView(false);
 }
 function statusOf(id) {
@@ -880,12 +1011,13 @@ function doSubmit() {
   $('#pfNote').value = '';
   renderChips(); renderCart();
   S.myOrders.unshift(order); lsSetJSON('myOrders', S.myOrders);
+  S.board.orders[order.id] = normalizeOrder(order);
+  saveBoard();
   if (connected) {
-    publishRaw(T_ORDER + order.id, order, function (err) {
-      if (err) { S.pending.push(order); lsSetJSON('pending', S.pending); toast('网络波动，订单会在联网后自动补发'); }
-    });
+    pushBoardSoon(30);
   } else {
     S.pending.push(order); lsSetJSON('pending', S.pending);
+    S.boardDirty = true; saveBoard();
     toast('当前离线，订单已保存，联网后会自动发送');
   }
   renderMyOrders();
@@ -988,12 +1120,11 @@ function setOrderStatus(id, status) {
   var ts = Date.now();
   mergeStatus(id, status, ts, true);
   if (connected) {
-    publishRaw(T_STATUS + id, { orderId: id, status: status, ts: ts }, function (err) {
-      if (err) { S.queuedStatus[id] = { status: status, ts: ts }; lsSetJSON('queuedStatus', S.queuedStatus); }
-    });
+    pushBoardSoon(30);
   } else {
     S.queuedStatus[id] = { status: status, ts: ts };
     lsSetJSON('queuedStatus', S.queuedStatus);
+    S.boardDirty = true; saveBoard();
     toast('网络重连中，状态将在联网后同步');
   }
   var msg = { accepted: '已接单，顾客端会收到通知', done: '订单已完成', cancelled: '订单已取消' };
@@ -1025,19 +1156,29 @@ function saveCatalog() {
   if (!cleaned.length) { toast('至少保留一个商品'); return; }
   S.catalog = cleaned;
   lsSetJSON('catalog', S.catalog);
+  S.board.catalog = cleaned;
+  S.board.catalogTs = Date.now();
+  lsSet('catalogApplied', '1');
+  saveBoard();
   if (connected) {
-    publishRaw(T_CATALOG, S.catalog, function (err) { if (err) toast('已保存到本机，联网后会自动同步给顾客'); });
+    pushBoardSoon(30);
+    toast('✅ 已保存，顾客端商品已同步更新');
   } else {
+    S.boardDirty = true; saveBoard();
     toast('已保存到本机，联网后会自动同步给顾客');
   }
   renderCatalogEditor();
-  toast('✅ 已保存，顾客端商品已同步更新');
 }
 function resetCatalog() {
   if (!window.confirm('确定恢复为默认商品清单吗？')) return;
   S.catalog = clone(DEFAULT_CATALOG);
   lsSetJSON('catalog', S.catalog);
-  if (connected) publishRaw(T_CATALOG, S.catalog);
+  S.board.catalog = S.catalog;
+  S.board.catalogTs = Date.now();
+  lsSet('catalogApplied', '1');
+  saveBoard();
+  if (connected) pushBoardSoon(30);
+  else { S.boardDirty = true; saveBoard(); }
   renderCatalogEditor();
   toast('已恢复默认商品');
 }
@@ -1139,7 +1280,7 @@ function bindEvents() {
       if (role === S.role) return;
       S.role = role; lsSet('role', role);
       startFloodWindow();
-      applySubscriptions();
+      applyBoardToViews(true);
       renderHeader(); renderTabs();
       switchTab(role === 'owner' ? 'owner' : 'order');
       toast(role === 'owner' ? '已切换为店主端' : '已切换为顾客端');
@@ -1208,12 +1349,24 @@ function bindEvents() {
 }
 
 /* ================= 启动 ================= */
+function migrateLocalIntoBoard() {
+  var b = S.board;
+  Object.keys(S.ownerOrders).forEach(function (id) { var o = S.ownerOrders[id]; if (o && o.id && !b.orders[id]) b.orders[id] = normalizeOrder(o); });
+  S.myOrders.forEach(function (o) { if (o && o.id && !b.orders[o.id]) b.orders[o.id] = normalizeOrder(o); });
+  Object.keys(S.statuses).forEach(function (id) {
+    var s = S.statuses[id]; var cur = b.statuses[id];
+    if (s && STATUS_TEXT[s.status] && (!cur || (s.ts || 0) > (cur.ts || 0))) b.statuses[id] = { status: s.status, ts: s.ts || 0 };
+  });
+  saveBoard();
+}
 function init() {
   renderHeader();
   loadProfileToForm();
   if (S.tab === 'myorders' || S.tab === 'owner' || S.tab === 'catalog') S.tab = S.role === 'owner' ? 'owner' : 'order';
   renderTabs();
   bindEvents();
+  migrateLocalIntoBoard();
+  applyBoardToViews(false);
   switchTab(S.role === 'owner' ? 'owner' : 'order');
   connectMQTT();
   if ('serviceWorker' in navigator && location.protocol === 'https:') {

@@ -1,5 +1,5 @@
 /* 超市订单通 · Service Worker：缓存应用外壳，断网也能打开界面 */
-var CACHE_NAME = 'chaoshi-order-v1';
+var CACHE_NAME = 'chaoshi-order-v2';
 var ASSETS = [
   './',
   './index.html',
@@ -30,6 +30,22 @@ self.addEventListener('fetch', function (event) {
   if (req.method !== 'GET') return;
   var url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
+  var isDoc = req.mode === 'navigate' || url.pathname.indexOf('index.html') >= 0 || url.pathname.slice(-1) === '/';
+  if (isDoc) {
+    // 页面本体：先联网拿最新版，断网时回退到缓存
+    event.respondWith(
+      fetch(req).then(function (res) {
+        if (res && res.ok) {
+          var copy = res.clone();
+          caches.open(CACHE_NAME).then(function (cache) { cache.put(req, copy); });
+        }
+        return res;
+      }).catch(function () {
+        return caches.match(req).then(function (c) { return c || caches.match('./index.html'); });
+      })
+    );
+    return;
+  }
   event.respondWith(
     caches.match(req).then(function (cached) {
       var network = fetch(req).then(function (res) {
