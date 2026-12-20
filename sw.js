@@ -1,5 +1,5 @@
 /* 超市订单通 · Service Worker：缓存应用外壳，断网也能打开界面 */
-var CACHE_NAME = 'chaoshi-order-v2';
+var CACHE_NAME = 'chaoshi-order-v3';
 var ASSETS = [
   './',
   './index.html',

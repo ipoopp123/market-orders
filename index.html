@@ -6,11 +6,24 @@
 <title>超市订单通</title>
 <meta name="theme-color" content="#16a34a">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="订单通">
+<meta name="format-detection" content="telephone=no">
 <link rel="manifest" href="./manifest.webmanifest">
-<link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+<link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" href="./icons/favicon-64.png">
+<!-- iPhone 启动画面（添加到主屏幕后从桌面打开时显示，避免白屏） -->
+<link rel="apple-touch-startup-image" href="./splash/splash-1320x2868.jpg" media="(device-width: 440px) and (device-height: 956px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)">
+<link rel="apple-touch-startup-image" href="./splash/splash-1290x2796.jpg" media="(device-width: 430px) and (device-height: 932px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)">
+<link rel="apple-touch-startup-image" href="./splash/splash-1206x2622.jpg" media="(device-width: 402px) and (device-height: 874px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)">
+<link rel="apple-touch-startup-image" href="./splash/splash-1179x2556.jpg" media="(device-width: 393px) and (device-height: 852px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)">
+<link rel="apple-touch-startup-image" href="./splash/splash-1284x2778.jpg" media="(device-width: 428px) and (device-height: 926px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)">
+<link rel="apple-touch-startup-image" href="./splash/splash-1170x2532.jpg" media="(device-width: 390px) and (device-height: 844px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)">
+<link rel="apple-touch-startup-image" href="./splash/splash-1242x2688.jpg" media="(device-width: 414px) and (device-height: 896px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)">
+<link rel="apple-touch-startup-image" href="./splash/splash-1125x2436.jpg" media="(device-width: 375px) and (device-height: 812px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)">
+<link rel="apple-touch-startup-image" href="./splash/splash-828x1792.jpg" media="(device-width: 414px) and (device-height: 896px) and (-webkit-device-pixel-ratio: 2) and (orientation: portrait)">
+<link rel="apple-touch-startup-image" href="./splash/splash-750x1334.jpg" media="(device-width: 375px) and (device-height: 667px) and (-webkit-device-pixel-ratio: 2) and (orientation: portrait)">
 <style>
 :root{
   --green:#16a34a; --green-d:#15803d; --green-l:#dcfce7; --teal:#0d9488;
@@ -27,7 +40,26 @@ body{
   background:#e3ece6; color:var(--text); font-size:15px; line-height:1.5;
   -webkit-font-smoothing:antialiased;
 }
-#app{max-width:480px;margin:0 auto;min-height:100vh;background:var(--bg);position:relative;display:flex;flex-direction:column;box-shadow:0 0 30px rgba(0,0,0,.07)}
+#app{max-width:480px;margin:0 auto;min-height:100vh;min-height:100dvh;background:var(--bg);position:relative;display:flex;flex-direction:column;box-shadow:0 0 30px rgba(0,0,0,.07);overflow-x:hidden}
+@media (display-mode: standalone){
+  #app{box-shadow:none}
+  body{background:var(--bg);overscroll-behavior-y:none}
+}
+button,input,select,textarea{touch-action:manipulation}
+a,button{-webkit-user-select:none;user-select:none}
+
+/* ===== iPhone「添加到主屏幕」提示条 ===== */
+.ios-tip{
+  display:flex;align-items:center;gap:8px;
+  background:#ecfdf5;border-bottom:1px solid #bbf7d0;color:#166534;
+  padding:9px 12px;font-size:12.5px;line-height:1.45;
+}
+.ios-tip.hidden{display:none}
+.ios-tip .ios-tip-txt{flex:1}
+.ios-tip .ios-tip-x{
+  flex-shrink:0;width:24px;height:24px;border-radius:50%;border:0;background:rgba(22,101,52,.1);
+  color:#166534;font-size:12px;line-height:24px;text-align:center;padding:0;cursor:pointer;
+}
 .hidden{display:none !important}
 
 /* ===== 顶栏 ===== */
@@ -270,6 +302,11 @@ select{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/
     <div class="conn connecting" id="connPill"><span class="dot"></span><span id="connText">连接中…</span></div>
   </header>
 
+  <div id="iosTip" class="ios-tip hidden">
+    <span class="ios-tip-txt"></span>
+    <button type="button" class="ios-tip-x" id="iosTipClose" aria-label="关闭提示">✕</button>
+  </div>
+
   <main>
     <!-- ============ 顾客端：下单 ============ -->
     <section class="view" id="view-order">
@@ -385,7 +422,13 @@ select{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/
 
       <div class="card">
         <div class="sec-title"><span>📲 安装到手机桌面</span></div>
-        <details class="guide"><summary>iPhone / iPad（Safari）</summary><p>用 Safari 打开本页面 → 点底部「分享」图标 → 选择「添加到主屏幕」→ 点「添加」。之后从桌面图标打开，就像 App 一样。</p></details>
+        <details class="guide" open><summary>iPhone / iPad（用 Safari 安装，像 App 一样全屏运行）</summary>
+          <p><b>1.</b> 用苹果自带的 <b>Safari 浏览器</b>打开本页面（微信/抖音里打开的话：先点右上角「···」→「在默认浏览器打开」）。</p>
+          <p><b>2.</b> 点屏幕底部中间的「分享」图标（方框带向上箭头 ⬆️）。</p>
+          <p><b>3.</b> 在弹出的菜单里往下滑，点「添加到主屏幕」→ 右上角点「添加」。</p>
+          <p><b>4.</b> 回到手机桌面，点新出现的「订单通」图标打开——没有地址栏、有自己的启动画面，和下载的 App 一样用，离线也能打开界面。</p>
+          <p class="tip-line left">如果「分享」菜单里找不到「添加到主屏幕」，请更新 iOS 系统，或在主屏幕搜索框里找找是否已经添加过。</p>
+        </details>
         <details class="guide"><summary>安卓手机（Chrome / 手机浏览器）</summary><p>用浏览器打开本页面 → 点右上角「⋮」菜单 → 选择「安装应用」或「添加到主屏幕」。</p></details>
         <details class="guide"><summary>在微信里打开不好用？</summary><p>点右上角「···」→ 选择「在默认浏览器打开」，再按上面的方法添加到桌面。</p></details>
       </div>
@@ -1368,10 +1411,29 @@ function init() {
   migrateLocalIntoBoard();
   applyBoardToViews(false);
   switchTab(S.role === 'owner' ? 'owner' : 'order');
+  initIOSTip();
   connectMQTT();
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
     navigator.serviceWorker.register('./sw.js').catch(function () {});
   }
+}
+/* iPhone / iPad 未安装到主屏幕时，提示如何「添加到主屏幕」当 App 用 */
+function initIOSTip() {
+  var tip = $('#iosTip');
+  if (!tip) return;
+  var ua = navigator.userAgent || '';
+  var isIOS = /iPhone|iPad|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  var standalone = (window.navigator.standalone === true) || (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+  if (!isIOS || standalone || lsGet('iosTipClosed', '0') === '1') return;
+  var inSafari = /Safari\//.test(ua) && !/CriOS|FxiOS|EdgiOS|OPiOS|MicroMessenger|QQ\/|MQQBrowser|Weibo|DingTalk|Alipay|Doubao|aweme|ByteLocale|NewsArticle/i.test(ua);
+  tip.querySelector('.ios-tip-txt').textContent = inSafari
+    ? '📲 想当 App 用？点底部「分享」图标 → 选「添加到主屏幕」'
+    : '📲 想当 App 用？先点右上角「···」用 Safari 打开，再点「分享」→「添加到主屏幕」';
+  tip.classList.remove('hidden');
+  $('#iosTipClose').addEventListener('click', function () {
+    tip.classList.add('hidden');
+    lsSet('iosTipClosed', '1');
+  });
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
 else init();
